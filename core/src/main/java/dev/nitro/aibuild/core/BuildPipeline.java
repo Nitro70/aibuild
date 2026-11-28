@@ -55,6 +55,22 @@ public final class BuildPipeline {
         }
     }
 
+    /**
+     * @param context what the model should know besides the request itself, such as
+     *                the surroundings and where the player is. Empty for none.
+     */
+    public Result run(String userPrompt, String context) throws BuildFailedException {
+        return run(withContext(userPrompt, context));
+    }
+
+    /** The request with its context appended, as the model receives it. */
+    public static String withContext(String userPrompt, String context) {
+        if (context == null || context.isBlank()) {
+            return userPrompt;
+        }
+        return "REQUEST: " + userPrompt + "\n\n" + context;
+    }
+
     public Result run(String userPrompt) throws BuildFailedException {
         String system = SystemPrompt.build(config.maxRadius, config.maxHeight, config.maxBlocks);
 

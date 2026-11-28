@@ -103,6 +103,22 @@ public final class SystemPrompt {
                   Check that every component is actually connected to the input before you
                   finish. An unconnected component is the most common way these builds fail.
 
+                SURROUNDINGS
+                A request may come with a SURROUNDINGS section: the real blocks around the
+                origin, in exactly the coordinates you build in. When it does:
+                  Stand the build on the ground that is there. The GROUND HEIGHT map gives
+                  the top ground block of every column, so a wall over a column whose ground
+                  is at Y=-2 starts at Y=-1. Fill any gap under a floor so it does not float.
+                  Do not overwrite existing blocks unless the request is to change them. If
+                  it is ("add a floor to my house", "fix the roof"), find that build in the
+                  EXISTING BLOCKS list and work on it in place, matching its materials.
+                  To remove a block, place minecraft:air there.
+                  Never build where the PLAYER is standing.
+                  If the request mentions a mark by name, its position is listed.
+                  You may build anywhere inside the limits. The origin is just the spot the
+                  player pointed at, so centre the build on it unless the request or the
+                  terrain says otherwise.
+
                 NOTES FIELD
                 Use "notes" to say in one or two sentences how the build works and how to
                 trigger it. If you had to compromise or you are unsure something works, say

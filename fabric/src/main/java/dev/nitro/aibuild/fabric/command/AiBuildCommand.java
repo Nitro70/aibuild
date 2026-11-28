@@ -12,17 +12,19 @@ import dev.nitro.aibuild.core.llm.LlmClientFactory;
 import dev.nitro.aibuild.core.llm.LlmException;
 import dev.nitro.aibuild.core.llm.Provider;
 import dev.nitro.aibuild.core.plan.Pos;
-import dev.nitro.aibuild.core.transform.Cardinal;
+import dev.nitro.aibuild.core.target.BuildTarget;
 import dev.nitro.aibuild.core.transform.CoordinateTransform;
-import dev.nitro.aibuild.core.transform.PlanRotation;
 import dev.nitro.aibuild.fabric.AiBuildMod;
 import dev.nitro.aibuild.fabric.build.ActiveBuild;
+import dev.nitro.aibuild.fabric.build.BuildPreparer;
+import dev.nitro.aibuild.fabric.world.Aim;
+import dev.nitro.aibuild.fabric.world.Marks;
+import dev.nitro.aibuild.fabric.world.SceneCapture;
 import dev.nitro.aibuild.fabric.config.ConfigLoader;
 import dev.nitro.aibuild.fabric.undo.BuildSnapshot;
 import net.minecraft.ChatFormatting;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
-import net.minecraft.core.BlockPos;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
@@ -30,6 +32,7 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.permissions.Permissions;
 
 import java.util.List;
+import java.util.Map;
 
 /** Everything {@code /aibuild} can do. */
 public final class AiBuildCommand {
@@ -65,6 +68,15 @@ public final class AiBuildCommand {
                 .then(Commands.literal("status").executes(AiBuildCommand::status))
                 .then(Commands.literal("reload").executes(AiBuildCommand::reload))
                 .then(Commands.literal("models").executes(AiBuildCommand::models))
+                .then(Commands.literal("mark")
+                        .then(Commands.argument("name", StringArgumentType.word())
+                                .executes(ctx -> mark(ctx, StringArgumentType.getString(ctx, "name")))))
+                .then(Commands.literal("unmark")
+                        .then(Commands.argument("name", StringArgumentType.word())
+                                .executes(ctx -> unmark(ctx, StringArgumentType.getString(ctx, "name")))))
+                .then(Commands.literal("marks")
+                        .executes(AiBuildCommand::listMarks)
+                        .then(Commands.literal("clear").executes(AiBuildCommand::clearMarks)))
                 .then(Commands.literal("provider")
                         .executes(AiBuildCommand::listProviders)
                         .then(Commands.argument("id", StringArgumentType.word())
@@ -116,20 +128,35 @@ public final class AiBuildCommand {
             return 0;
         }
 
-        // Work the origin out now, on the server thread, so the build lands where
-        // the player stood when they asked rather than wherever they wander to.
+        // Work the origin and the surroundings out now, on the server thread, so the
+        // build lands where the player pointed when they asked rather than wherever
+        // they wander to while the model thinks.
         ServerLevel level = source.getLevel();
-        Cardinal facing = Cardinal.fromYaw(player.getYRot());
-        BlockPos base = player.blockPosition();
-        Pos origin = offsetFrom(base, facing, config.originOffset);
-        PlanRotation rotation = config.rotateToPlayer ? PlanRotation.toFace(facing) : PlanRotation.NONE;
-        CoordinateTransform transform = new CoordinateTransform(origin, rotation);
+        BuildPreparer.Prepared prepared;
+        try {
+            prepared = BuildPreparer.prepare(level, player, prompt, config);
+        } catch (RuntimeException e) {
+            WAITING_ON_MODEL.remove(player.getUUID());
+            AiBuildMod.LOGGER.error("Could not read the area for '{}'", prompt, e);
+            source.sendFailure(Component.literal("Could not read the area around the build: " + e.getMessage()));
+            return 0;
+        }
+        if (prepared.prompt().isBlank()) {
+            WAITING_ON_MODEL.remove(player.getUUID());
+            source.sendFailure(Component.literal("Say what to build after the location, e.g. /aibuild at 10 64 20 a well"));
+            return 0;
+        }
+        CoordinateTransform transform = prepared.transform();
+        String request = prepared.prompt();
+        String context = prepared.context();
 
         MinecraftServer server = source.getServer();
         AiBuildMod.markBuilt(player.getUUID());
 
         source.sendSuccess(() -> Component.literal("Asking " + config.activeProvider().displayName()
-                + " for: " + prompt).withStyle(ChatFormatting.GRAY), false);
+                + " for: " + request + ", " + prepared.where()
+                + (context.isEmpty() ? "" : ". It can see the area around it."))
+                .withStyle(ChatFormatting.GRAY), false);
 
         AiBuildMod.executor().submit(() -> {
             try {
@@ -137,7 +164,7 @@ public final class AiBuildCommand {
                         config.activeProvider().displayName(),
                         line -> sendLater(server, player, line, ChatFormatting.YELLOW)));
                 BuildPipeline pipeline = new BuildPipeline(client, AiBuildMod.registry(), config);
-                BuildPipeline.Result result = pipeline.run(prompt);
+                BuildPipeline.Result result = pipeline.run(request, context);
 
                 // Back to the server thread: nothing may touch the world off it.
                 server.execute(() -> {
@@ -171,15 +198,6 @@ public final class AiBuildCommand {
             }
         });
         return 1;
-    }
-
-    private static Pos offsetFrom(BlockPos base, Cardinal facing, int distance) {
-        return switch (facing) {
-            case NORTH -> new Pos(base.getX(), base.getY(), base.getZ() - distance);
-            case SOUTH -> new Pos(base.getX(), base.getY(), base.getZ() + distance);
-            case EAST -> new Pos(base.getX() + distance, base.getY(), base.getZ());
-            case WEST -> new Pos(base.getX() - distance, base.getY(), base.getZ());
-        };
     }
 
     // ------------------------------------------------------------- housekeeping
@@ -349,6 +367,56 @@ public final class AiBuildCommand {
         return 1;
     }
 
+    // ------------------------------------------------------------------- marks
+
+    private static int mark(CommandContext<CommandSourceStack> ctx, String name) throws CommandSyntaxException {
+        CommandSourceStack source = ctx.getSource();
+        ServerPlayer player = source.getPlayerOrException();
+        if (!BuildTarget.MARK_NAME.matcher(name).matches()) {
+            source.sendFailure(Component.literal("Mark names are letters, digits, - and _, up to 24."));
+            return 0;
+        }
+        Aim.Target aim = Aim.lookTarget(player, AiBuildMod.config().lookRange);
+        Pos pos = aim != null ? aim.origin() : Aim.feet(player);
+        Marks.set(player.getUUID(), name, SceneCapture.dimensionOf(source.getLevel()), pos);
+        source.sendSuccess(() -> Component.literal("Marked '" + name + "' at " + pos
+                + (aim != null ? " (where you are looking)" : " (where you stand)")
+                + ". Use it like: /aibuild at " + name + " a fountain").withStyle(ChatFormatting.GREEN), false);
+        return 1;
+    }
+
+    private static int unmark(CommandContext<CommandSourceStack> ctx, String name) throws CommandSyntaxException {
+        CommandSourceStack source = ctx.getSource();
+        ServerPlayer player = source.getPlayerOrException();
+        if (!Marks.remove(player.getUUID(), name)) {
+            source.sendFailure(Component.literal("No mark called '" + name + "'."));
+            return 0;
+        }
+        source.sendSuccess(() -> Component.literal("Removed mark '" + name + "'."), false);
+        return 1;
+    }
+
+    private static int listMarks(CommandContext<CommandSourceStack> ctx) throws CommandSyntaxException {
+        CommandSourceStack source = ctx.getSource();
+        ServerPlayer player = source.getPlayerOrException();
+        Map<String, String> all = Marks.describeAll(player.getUUID());
+        if (all.isEmpty()) {
+            source.sendSuccess(() -> Component.literal(
+                    "No marks yet. Look at a spot and run /aibuild mark <name>.").withStyle(ChatFormatting.GRAY), false);
+            return 1;
+        }
+        source.sendSuccess(() -> Component.literal("Marks:").withStyle(ChatFormatting.AQUA), false);
+        all.forEach((name, where) -> source.sendSuccess(() -> Component.literal("  " + name + "  " + where), false));
+        return 1;
+    }
+
+    private static int clearMarks(CommandContext<CommandSourceStack> ctx) throws CommandSyntaxException {
+        CommandSourceStack source = ctx.getSource();
+        Marks.clear(source.getPlayerOrException().getUUID());
+        source.sendSuccess(() -> Component.literal("Cleared your marks."), false);
+        return 1;
+    }
+
     private static int serverInfo(CommandContext<CommandSourceStack> ctx) {
         String version = net.fabricmc.loader.api.FabricLoader.getInstance()
                 .getModContainer(AiBuildMod.MOD_ID)
@@ -365,7 +433,10 @@ public final class AiBuildCommand {
         source.sendSuccess(() -> Component.literal("/aibuild <what to build>")
                 .withStyle(ChatFormatting.AQUA), false);
         source.sendSuccess(() -> Component.literal(
-                "  undo, cancel, status, models, provider [id], model <id>, reload")
+                "  Builds where you look. Or: /aibuild at <x y z | mark | me> <what to build>")
+                .withStyle(ChatFormatting.GRAY), false);
+        source.sendSuccess(() -> Component.literal(
+                "  mark <name>, marks, undo, cancel, status, models, provider [id], model <id>, reload")
                 .withStyle(ChatFormatting.GRAY), false);
         return 1;
     }

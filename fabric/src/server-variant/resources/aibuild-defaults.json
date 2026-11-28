@@ -6,5 +6,6 @@
   "maxRadius": 32,
   "maxHeight": 32,
   "blocksPerTick": 8,
-  "undoHistory": 5
+  "undoHistory": 5,
+  "mcpEnabled": false
 }

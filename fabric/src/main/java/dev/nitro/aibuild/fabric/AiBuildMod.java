@@ -7,6 +7,8 @@ import dev.nitro.aibuild.fabric.build.BuildScheduler;
 import dev.nitro.aibuild.fabric.command.AiBuildCommand;
 import dev.nitro.aibuild.fabric.config.ConfigLoader;
 import dev.nitro.aibuild.fabric.control.ControlServer;
+import dev.nitro.aibuild.fabric.mcp.McpHost;
+import dev.nitro.aibuild.fabric.mcp.ServerWorldBackend;
 import dev.nitro.aibuild.fabric.undo.UndoStore;
 import dev.nitro.aibuild.fabric.world.FabricBlockRegistry;
 import net.fabricmc.api.ModInitializer;
@@ -18,6 +20,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.HashMap;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
@@ -53,6 +57,9 @@ public final class AiBuildMod implements ModInitializer {
     /** Optional TCP port for driving the mod from outside the game. Off by default. */
     private static final ControlServer CONTROL = new ControlServer();
 
+    /** Run after every config reload, so things like the MCP port follow the file. */
+    private static final List<Runnable> RELOAD_HOOKS = new CopyOnWriteArrayList<>();
+
     @Override
     public void onInitialize() {
         reloadConfig();
@@ -72,6 +79,12 @@ public final class AiBuildMod implements ModInitializer {
         ServerTickEvents.END_SERVER_TICK.register(server -> scheduler.tick(server));
 
         ServerLifecycleEvents.SERVER_STOPPING.register(server -> {
+            if (server.isDedicatedServer()) {
+                // On a client the MCP belongs to the client and outlives any one world.
+                McpHost.stop();
+                RELOAD_HOOKS.remove(dedicatedMcp);
+                dedicatedMcp = null;
+            }
             CONTROL.stop();
             scheduler.clear();
             undoStore.clear();
@@ -88,10 +101,29 @@ public final class AiBuildMod implements ModInitializer {
             if (note != null) {
                 LOGGER.info(note);
             }
+            if (server.isDedicatedServer()) {
+                dedicatedMcp = () -> {
+                    String mcp = McpHost.apply(config, () -> new ServerWorldBackend(server, null,
+                            "Dedicated server \"" + server.getMotd() + "\"", null));
+                    if (mcp != null) {
+                        LOGGER.info(mcp);
+                    }
+                };
+                dedicatedMcp.run();
+                RELOAD_HOOKS.add(dedicatedMcp);
+            }
         });
 
         LOGGER.info("AIBuild ready. Provider: {}. Config: {}",
                 config.activeProvider().id(), ConfigLoader.configPath());
+    }
+
+    /** The dedicated server's MCP restart hook, while one is running. */
+    private static Runnable dedicatedMcp;
+
+    /** Registers something to run after each config reload. */
+    public static void onReload(Runnable hook) {
+        RELOAD_HOOKS.add(hook);
     }
 
     private static ExecutorService newExecutor() {
@@ -111,6 +143,13 @@ public final class AiBuildMod implements ModInitializer {
         scheduler = new BuildScheduler(undoStore, config.blocksPerTick);
         if (result.warning() != null) {
             LOGGER.warn(result.warning());
+        }
+        for (Runnable hook : RELOAD_HOOKS) {
+            try {
+                hook.run();
+            } catch (RuntimeException e) {
+                LOGGER.warn("AIBuild reload hook failed", e);
+            }
         }
         return result.warning();
     }

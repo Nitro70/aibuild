@@ -22,6 +22,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Deque;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
 
 /**
  * Builds by sending /setblock and /fill from the client, for servers that do not
@@ -42,21 +43,34 @@ public final class CommandBuildRunner {
 
     private static final int UNDO_LIMIT = 20;
 
+    /**
+     * How a batch ended, for whoever is waiting on it (the MCP tools).
+     *
+     * @param sent   commands actually sent, which is fewer than all of them when cancelled
+     * @param failed commands the server answered with an error
+     */
+    public record Result(String name, int blocks, int commands, int sent, int failed, boolean cancelled,
+                         String firstFailure) {}
+
     /** One batch of commands being sent, either a build or an undo of one. */
     private static final class Job {
         final String name;
         final List<String> commands;
         final int blocks;
         final boolean undo;
+        /** Commands per tick for this batch, or 0 for the configured rate. */
+        final int perTick;
+        final CompletableFuture<Result> done = new CompletableFuture<>();
         int next;
         int settleTicksLeft = -1;
         boolean cancelled;
 
-        Job(String name, List<String> commands, int blocks, boolean undo) {
+        Job(String name, List<String> commands, int blocks, boolean undo, int perTick) {
             this.name = name;
             this.commands = commands;
             this.blocks = blocks;
             this.undo = undo;
+            this.perTick = perTick;
         }
 
         boolean sending() {
@@ -124,10 +138,21 @@ public final class CommandBuildRunner {
      */
     public static void startBuild(String name, List<Placement> placements, CoordinateTransform transform,
                                   String dimension, boolean flipDiodes) {
+        startBuild(name, placements, transform, dimension, flipDiodes, 0);
+    }
+
+    /**
+     * @param perTick commands per tick, or 0 for the configured rate
+     * @return completes when the server has answered the last command, or null
+     *         when there is no world to build in
+     */
+    public static CompletableFuture<Result> startBuild(String name, List<Placement> placements,
+                                                       CoordinateTransform transform, String dimension,
+                                                       boolean flipDiodes, int perTick) {
         Minecraft client = Minecraft.getInstance();
         ClientLevel level = client.level;
         if (level == null || client.getConnection() == null) {
-            return;
+            return null;
         }
         bindTo(client.getConnection());
 
@@ -160,21 +185,39 @@ public final class CommandBuildRunner {
             UNDO.removeLast();
         }
 
-        begin(new Job(name, commands, forward.size(), false));
+        Job job = new Job(name, commands, forward.size(), false, perTick);
+        begin(job);
         if (skipped > 0) {
             say(Component.literal(skipped + " blocks could not be resolved and were skipped.")
                     .withStyle(ChatFormatting.YELLOW));
         }
+        return job.done;
     }
 
     /** @return false when there is nothing to undo */
     public static boolean startUndo() {
+        return startUndoJob() != null;
+    }
+
+    /** @return completes when the undo has been answered, or null when there is nothing to undo */
+    public static CompletableFuture<Result> startUndoJob() {
         UndoRecord record = UNDO.poll();
         if (record == null) {
-            return false;
+            return null;
         }
-        begin(new Job(record.name(), record.commands(), record.blocks(), true));
-        return true;
+        Job job = new Job(record.name(), record.commands(), record.blocks(), true, 0);
+        begin(job);
+        return job.done;
+    }
+
+    /** What is being sent right now, or null. For the MCP status line. */
+    public static String describeActive() {
+        Job job = active;
+        if (job == null) {
+            return null;
+        }
+        int percent = Math.round(100f * job.next / Math.max(1, job.commands.size()));
+        return (job.undo ? "undoing \"" : "placing \"") + job.name + "\" with commands, " + percent + "% sent";
     }
 
     public static boolean cancel() {
@@ -202,6 +245,10 @@ public final class CommandBuildRunner {
         // would now point at somebody else's blocks, so it all has to go.
         if (connection != boundTo) {
             if (boundTo != null) {
+                if (active != null) {
+                    active.done.completeExceptionally(
+                            new IllegalStateException("the connection changed before the build finished"));
+                }
                 active = null;
                 UNDO.clear();
             }
@@ -212,7 +259,7 @@ public final class CommandBuildRunner {
         }
 
         if (active.sending()) {
-            int budget = AiBuildMod.config().commandsPerTick;
+            int budget = active.perTick > 0 ? active.perTick : AiBuildMod.config().commandsPerTick;
             for (int i = 0; i < budget && active.sending(); i++) {
                 // Sent as the raw packet rather than through sendCommand, which would
                 // hand it straight back to the client command dispatcher.
@@ -269,6 +316,8 @@ public final class CommandBuildRunner {
         if (failed > 0 && firstFailure != null) {
             say(Component.literal("First failure: " + firstFailure).withStyle(ChatFormatting.GRAY));
         }
+        job.done.complete(new Result(job.name, job.blocks, job.commands.size(), job.next, failed,
+                job.cancelled, firstFailure));
     }
 
     private static void bindTo(ClientPacketListener connection) {

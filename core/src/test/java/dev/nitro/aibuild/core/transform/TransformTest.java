@@ -56,17 +56,40 @@ class TransformTest {
         assertEquals(start, turned);
     }
 
-    /** Plans are authored facing north, so toFace turns the front toward the player. */
+    /**
+     * Plans are authored with their front to the north. The build sits in front of
+     * the player, so its front has to point back at them: opposite to their look.
+     */
     @Test
-    void toFaceTurnsPlanNorthTowardTheTarget() {
-        assertEquals(PlanRotation.NONE, PlanRotation.toFace(Cardinal.NORTH));
-        assertEquals(PlanRotation.CLOCKWISE_90, PlanRotation.toFace(Cardinal.EAST));
-        assertEquals(PlanRotation.CLOCKWISE_180, PlanRotation.toFace(Cardinal.SOUTH));
-        assertEquals(PlanRotation.COUNTERCLOCKWISE_90, PlanRotation.toFace(Cardinal.WEST));
+    void toFaceTurnsThePlanFrontBackTowardThePlayer() {
+        assertEquals(PlanRotation.CLOCKWISE_180, PlanRotation.toFace(Cardinal.NORTH));
+        assertEquals(PlanRotation.COUNTERCLOCKWISE_90, PlanRotation.toFace(Cardinal.EAST));
+        assertEquals(PlanRotation.NONE, PlanRotation.toFace(Cardinal.SOUTH));
+        assertEquals(PlanRotation.CLOCKWISE_90, PlanRotation.toFace(Cardinal.WEST));
 
-        // The front of the build ends up pointing the way the player looks.
+        // Looking east, the player stands to the west of the build, so its front
+        // (plan north) must point west.
         Pos front = new Pos(0, 0, -1);
-        assertEquals(new Pos(1, 0, 0), PlanRotation.toFace(Cardinal.EAST).apply(front));
+        assertEquals(new Pos(-1, 0, 0), PlanRotation.toFace(Cardinal.EAST).apply(front));
+        // Looking north, the player is to the south.
+        assertEquals(new Pos(0, 0, 1), PlanRotation.toFace(Cardinal.NORTH).apply(front));
+    }
+
+    @Test
+    void inverseUndoesEveryRotation() {
+        Pos p = new Pos(3, 2, -7);
+        for (PlanRotation rotation : PlanRotation.values()) {
+            assertEquals(p, rotation.inverse().apply(rotation.apply(p)), rotation.name());
+        }
+    }
+
+    @Test
+    void toLocalIsTheInverseOfToWorld() {
+        for (PlanRotation rotation : PlanRotation.values()) {
+            CoordinateTransform transform = new CoordinateTransform(new Pos(100, 64, -20), rotation);
+            Pos local = new Pos(4, -1, -9);
+            assertEquals(local, transform.toLocal(transform.toWorld(local)), rotation.name());
+        }
     }
 
     @Test

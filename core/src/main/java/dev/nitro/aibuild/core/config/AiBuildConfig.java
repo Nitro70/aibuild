@@ -146,6 +146,68 @@ public final class AiBuildConfig {
     /** Shared secret. Required when binding to anything other than loopback. */
     public String controlToken = "";
 
+    // ------------------------------------------------------------ surroundings
+
+    /**
+     * Show the model the blocks around the build: ground height, what the ground
+     * is made of, and anything already built there. Lets it stand a build on
+     * uneven ground, avoid what is in the way, and change an existing build when
+     * asked ("add a second floor to my house").
+     */
+    public boolean seeSurroundings = true;
+
+    /** How far the model can see from the build's origin, on X and Z. */
+    public int sceneRadius = 16;
+
+    /** How far below the origin it looks. */
+    public int sceneBelow = 8;
+
+    /** How far above the origin it looks. */
+    public int sceneAbove = 24;
+
+    // ---------------------------------------------------------- where it goes
+
+    /**
+     * Build where the crosshair points, when it points at a block in range.
+     * Otherwise a build goes {@link #originOffset} blocks in front of the player.
+     */
+    public boolean buildWhereLooking = true;
+
+    /** How far the crosshair can reach for {@link #buildWhereLooking}. */
+    public int lookRange = 128;
+
+    // -------------------------------------------------------------------- MCP
+
+    /**
+     * Run an MCP server so an agent (Claude Code, for one) can look at the world
+     * and build directly, without typing in game. It listens on loopback only
+     * unless {@link #mcpToken} is set, and refuses browser requests.
+     */
+    public boolean mcpEnabled = true;
+
+    public int mcpPort = 25586;
+
+    /** Loopback only unless a token is set. */
+    public String mcpBindAddress = "127.0.0.1";
+
+    /** Bearer token. Required when binding to anything other than loopback. */
+    public String mcpToken = "";
+
+    /** Largest single build through MCP. */
+    public long mcpMaxBlocks = 250000;
+
+    /** Largest size of an MCP build on any one axis. */
+    public int mcpMaxSpan = 512;
+
+    /** Blocks an MCP build places per step. 0 places it all in one go. */
+    public int mcpBlocksPerStep = 4000;
+
+    /** Allow the agent to run game commands (as the player, with the player's permissions). */
+    public boolean mcpAllowCommands = true;
+
+    /** Allow the agent to ask the mod's own AI to build, which spends your provider's credit. */
+    public boolean mcpAllowAiBuild = true;
+
     /** Blocks the server refuses to place, whatever the model asks for. */
     public Set<String> blacklist = new LinkedHashSet<>(Set.of(
             "minecraft:bedrock",
@@ -232,6 +294,22 @@ public final class AiBuildConfig {
             buildMode = BuildMode.AUTO.id();
         }
         commandsPerTick = (int) clamp(commandsPerTick, 1, 200);
+
+        sceneRadius = (int) clamp(sceneRadius, 2, 48);
+        sceneBelow = (int) clamp(sceneBelow, 0, 64);
+        sceneAbove = (int) clamp(sceneAbove, 1, 96);
+        lookRange = (int) clamp(lookRange, 4, 512);
+
+        mcpPort = (int) clamp(mcpPort, 1, 65535);
+        if (mcpBindAddress == null || mcpBindAddress.isBlank()) {
+            mcpBindAddress = "127.0.0.1";
+        }
+        if (mcpToken == null) {
+            mcpToken = "";
+        }
+        mcpMaxBlocks = (long) clamp(mcpMaxBlocks, 1, 5_000_000);
+        mcpMaxSpan = (int) clamp(mcpMaxSpan, 1, 4096);
+        mcpBlocksPerStep = (int) clamp(mcpBlocksPerStep, 0, 1_000_000);
 
         controlPort = (int) clamp(controlPort, 1, 65535);
         if (controlBindAddress == null || controlBindAddress.isBlank()) {

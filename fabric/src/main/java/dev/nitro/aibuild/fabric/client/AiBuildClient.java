@@ -28,6 +28,7 @@ public final class AiBuildClient implements ClientModInitializer {
         });
 
         FeedbackFilter.register();
+        dev.nitro.aibuild.fabric.client.mcp.ClientMcp.register();
         ClientTickEvents.END_CLIENT_TICK.register(CommandBuildRunner::tick);
     }
 }

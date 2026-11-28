@@ -13,10 +13,13 @@ import dev.nitro.aibuild.core.llm.LlmClientFactory;
 import dev.nitro.aibuild.core.llm.LlmException;
 import dev.nitro.aibuild.core.llm.Provider;
 import dev.nitro.aibuild.core.plan.Pos;
-import dev.nitro.aibuild.core.transform.Cardinal;
+import dev.nitro.aibuild.core.target.BuildTarget;
 import dev.nitro.aibuild.core.transform.CoordinateTransform;
-import dev.nitro.aibuild.core.transform.PlanRotation;
 import dev.nitro.aibuild.fabric.AiBuildMod;
+import dev.nitro.aibuild.fabric.build.BuildPreparer;
+import dev.nitro.aibuild.fabric.world.Aim;
+import dev.nitro.aibuild.fabric.world.Marks;
+import dev.nitro.aibuild.fabric.world.SceneCapture;
 import dev.nitro.aibuild.fabric.client.ServerCapabilities.Route;
 import dev.nitro.aibuild.fabric.client.screen.AiBuildConfigScreen;
 import dev.nitro.aibuild.fabric.config.ConfigLoader;
@@ -25,11 +28,11 @@ import net.fabricmc.fabric.api.client.command.v2.FabricClientCommandSource;
 import net.minecraft.ChatFormatting;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.player.LocalPlayer;
-import net.minecraft.core.BlockPos;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.protocol.game.ServerboundChatCommandPacket;
 
 import java.util.List;
+import java.util.Map;
 
 /**
  * {@code /aibuild} as a client command, so it exists and autocompletes on any
@@ -72,6 +75,15 @@ public final class ClientBuildCommand {
                 .then(ClientCommands.literal("config").executes(ctx -> openSettings()))
                 .then(ClientCommands.literal("reload").executes(ClientBuildCommand::reload))
                 .then(ClientCommands.literal("models").executes(ClientBuildCommand::models))
+                .then(ClientCommands.literal("mark")
+                        .then(ClientCommands.argument("name", StringArgumentType.word())
+                                .executes(ctx -> mark(ctx, StringArgumentType.getString(ctx, "name")))))
+                .then(ClientCommands.literal("unmark")
+                        .then(ClientCommands.argument("name", StringArgumentType.word())
+                                .executes(ctx -> unmark(ctx, StringArgumentType.getString(ctx, "name")))))
+                .then(ClientCommands.literal("marks")
+                        .executes(ClientBuildCommand::listMarks)
+                        .then(ClientCommands.literal("clear").executes(ClientBuildCommand::clearMarks)))
                 .then(mode)
                 .then(provider)
                 .then(ClientCommands.literal("model")
@@ -188,23 +200,35 @@ public final class ClientBuildCommand {
         }
 
         // Pinned now, on the client thread, so the build lands where the player
-        // stood when they asked, in the dimension they were in.
+        // pointed when they asked, in the dimension they were in.
         LocalPlayer player = source.getPlayer();
-        Cardinal facing = Cardinal.fromYaw(player.getYRot());
-        BlockPos base = player.blockPosition();
-        Pos origin = offsetFrom(base, facing, config.originOffset);
-        PlanRotation rotation = config.rotateToPlayer ? PlanRotation.toFace(facing) : PlanRotation.NONE;
-        CoordinateTransform transform = new CoordinateTransform(origin, rotation);
+        BuildPreparer.Prepared prepared;
+        try {
+            prepared = BuildPreparer.prepare(source.getLevel(), player, prompt, config);
+        } catch (RuntimeException e) {
+            AiBuildMod.LOGGER.error("Could not read the area for '{}'", prompt, e);
+            source.sendError(Component.literal("Could not read the area around the build: " + e.getMessage()));
+            return 0;
+        }
+        if (prepared.prompt().isBlank()) {
+            source.sendError(Component.literal("Say what to build after the location, e.g. /aibuild at 10 64 20 a well"));
+            return 0;
+        }
+        CoordinateTransform transform = prepared.transform();
+        String request = prepared.prompt();
+        String context = prepared.context();
         String dimension = source.getLevel().dimension().identifier().toString();
         boolean flip = config.flipRepeaterFacing;
 
         source.sendFeedback(Component.literal("Asking " + config.activeProvider().displayName()
-                + " for: " + prompt).withStyle(ChatFormatting.GRAY));
+                + " for: " + request + ", " + prepared.where()
+                + (context.isEmpty() ? "" : ". It can see the area around it."))
+                .withStyle(ChatFormatting.GRAY));
 
         waitingOnModel = true;
         AiBuildMod.executor().submit(() -> {
             try {
-                BuildPipeline.Result result = new BuildPipeline(llm, AiBuildMod.registry(), config).run(prompt);
+                BuildPipeline.Result result = new BuildPipeline(llm, AiBuildMod.registry(), config).run(request, context);
                 client.execute(() -> {
                     if (!result.plan().notes().isBlank()) {
                         CommandBuildRunner.say(Component.literal(result.plan().notes())
@@ -233,13 +257,65 @@ public final class ClientBuildCommand {
         return 1;
     }
 
-    private static Pos offsetFrom(BlockPos base, Cardinal facing, int distance) {
-        return switch (facing) {
-            case NORTH -> new Pos(base.getX(), base.getY(), base.getZ() - distance);
-            case SOUTH -> new Pos(base.getX(), base.getY(), base.getZ() + distance);
-            case EAST -> new Pos(base.getX() + distance, base.getY(), base.getZ());
-            case WEST -> new Pos(base.getX() - distance, base.getY(), base.getZ());
-        };
+    // ------------------------------------------------------------------- marks
+
+    /**
+     * Marks live wherever builds are made. With the server building, the server
+     * keeps them, since it is the one reading prompts; otherwise they are kept here.
+     */
+    private static int mark(CommandContext<FabricClientCommandSource> ctx, String name) {
+        if (serverOwnsConfig()) {
+            return forward(ctx);
+        }
+        FabricClientCommandSource source = ctx.getSource();
+        if (!BuildTarget.MARK_NAME.matcher(name).matches()) {
+            source.sendError(Component.literal("Mark names are letters, digits, - and _, up to 24."));
+            return 0;
+        }
+        LocalPlayer player = source.getPlayer();
+        Aim.Target aim = Aim.lookTarget(player, AiBuildMod.config().lookRange);
+        Pos pos = aim != null ? aim.origin() : Aim.feet(player);
+        Marks.set(player.getUUID(), name, SceneCapture.dimensionOf(source.getLevel()), pos);
+        source.sendFeedback(Component.literal("Marked '" + name + "' at " + pos
+                + (aim != null ? " (where you are looking)" : " (where you stand)")
+                + ". Use it like: /aibuild at " + name + " a fountain").withStyle(ChatFormatting.GREEN));
+        return 1;
+    }
+
+    private static int unmark(CommandContext<FabricClientCommandSource> ctx, String name) {
+        if (serverOwnsConfig()) {
+            return forward(ctx);
+        }
+        if (!Marks.remove(ctx.getSource().getPlayer().getUUID(), name)) {
+            ctx.getSource().sendError(Component.literal("No mark called '" + name + "'."));
+            return 0;
+        }
+        ctx.getSource().sendFeedback(Component.literal("Removed mark '" + name + "'."));
+        return 1;
+    }
+
+    private static int listMarks(CommandContext<FabricClientCommandSource> ctx) {
+        if (serverOwnsConfig()) {
+            return forward(ctx);
+        }
+        Map<String, String> all = Marks.describeAll(ctx.getSource().getPlayer().getUUID());
+        if (all.isEmpty()) {
+            ctx.getSource().sendFeedback(Component.literal(
+                    "No marks yet. Look at a spot and run /aibuild mark <name>.").withStyle(ChatFormatting.GRAY));
+            return 1;
+        }
+        ctx.getSource().sendFeedback(Component.literal("Marks:").withStyle(ChatFormatting.AQUA));
+        all.forEach((name, where) -> ctx.getSource().sendFeedback(Component.literal("  " + name + "  " + where)));
+        return 1;
+    }
+
+    private static int clearMarks(CommandContext<FabricClientCommandSource> ctx) {
+        if (serverOwnsConfig()) {
+            return forward(ctx);
+        }
+        Marks.clear(ctx.getSource().getPlayer().getUUID());
+        ctx.getSource().sendFeedback(Component.literal("Cleared your marks."));
+        return 1;
     }
 
     // ---------------------------------------------------------- undo / cancel
@@ -476,7 +552,10 @@ public final class ClientBuildCommand {
     private static int usage(CommandContext<FabricClientCommandSource> ctx) {
         ctx.getSource().sendFeedback(Component.literal("/aibuild <what to build>").withStyle(ChatFormatting.AQUA));
         ctx.getSource().sendFeedback(Component.literal(
-                "  undo, cancel, status, config, mode, provider, model, models, reload")
+                "  Builds where you look. Or: /aibuild at <x y z | mark | me> <what to build>")
+                .withStyle(ChatFormatting.GRAY));
+        ctx.getSource().sendFeedback(Component.literal(
+                "  mark <name>, marks, undo, cancel, status, config, mode, provider, model, models, reload")
                 .withStyle(ChatFormatting.GRAY));
         return 1;
     }

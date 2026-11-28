@@ -39,6 +39,12 @@ public final class UndoStore {
         }
     }
 
+    /** The build that undo would revert next, without reverting it. */
+    public BuildSnapshot peek(UUID player) {
+        Deque<BuildSnapshot> stack = history.get(player);
+        return stack == null ? null : stack.peek();
+    }
+
     public boolean hasUndo(UUID player) {
         Deque<BuildSnapshot> stack = history.get(player);
         return stack != null && !stack.isEmpty();

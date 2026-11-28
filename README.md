@@ -14,7 +14,49 @@ Minecraft **26.3**, Fabric, Java 25.
 /aibuild a compact 2x2 piston door
 /aibuild a cactus farm with a chest
 /aibuild a small stone bridge with lanterns
+/aibuild add a second floor to this house
 ```
+
+- **It builds where you look.** Point the crosshair at a spot, up to 128 blocks away, and run the
+  command. Or give a place: `/aibuild at 120 64 -30 a tower`, `/aibuild at gate an archway`.
+- **It sees what is already there.** The model gets the ground height, what the ground is made of
+  and every block that was placed around the build, so it stands things on the real terrain and can
+  change a build you already have.
+- **An agent can build too.** The mod runs an [MCP](#mcp-let-an-agent-build) server on your own PC,
+  so Claude Code (or any MCP client) can look at your world and build in it directly, with no
+  typing in game.
+
+## Where it builds
+
+| You type | It builds |
+|---|---|
+| `/aibuild a fountain` | where your crosshair is, or 3 blocks in front of you if it is on nothing |
+| `/aibuild at 120 64 -30 a fountain` | at those coordinates. `~` works: `at ~ ~ ~10` |
+| `/aibuild at gate a fountain` | at a mark you saved earlier |
+| `/aibuild at me a fountain` | where you are standing |
+
+Marks are named spots: look at one and run `/aibuild mark gate`. Then `/aibuild at gate ...`, or
+just mention them, as in `/aibuild a cobblestone wall from mark a to mark b`, since the model is
+told where every mark is. `/aibuild marks` lists them, `/aibuild unmark gate` and
+`/aibuild marks clear` remove them. Marks last until the game closes.
+
+The front of the build (its door, its lever) faces you. Up to 0.3.3 it faced away, which put the
+lever on the far side of every contraption.
+
+## It sees what is there
+
+Before asking the model, the mod reads the area around the build (32 by 32 blocks, from 8 below
+to 24 above, by default) and sends it along:
+
+- the height of the ground in every column, so a house on a slope gets a foundation rather than
+  floating or cutting into the hill
+- what the ground is made of, so it knows where the water and the sand are
+- every block that is not natural ground (your builds, tree trunks, redstone) merged into boxes, so
+  "put a roof on my house" or "a path from the door to the lake" have something to work with
+- where the tree canopies are, where you are standing and where your marks are
+
+It is told the real compass directions too, so "a bridge to the east" means east. Turn it off with
+`seeSurroundings`, or change how far it looks with `sceneRadius`, `sceneBelow` and `sceneAbove`.
 
 ## Build modes
 
@@ -153,7 +195,10 @@ key**, because chat is written to the server log, and a key in a log is a key th
 
 | Command | What it does |
 |---|---|
-| `/aibuild <what to build>` | Build it |
+| `/aibuild <what to build>` | Build it, where you are looking |
+| `/aibuild at <x y z \| mark \| me> <what>` | Build it there |
+| `/aibuild mark <name>` | Save the spot you are looking at |
+| `/aibuild marks` / `marks clear` / `unmark <name>` | List or remove marks |
 | `/aibuild undo` | Put back what the last build replaced |
 | `/aibuild cancel` | Stop a build that is still going |
 | `/aibuild status` | Provider, model, whether a key is set, current limits |
@@ -180,7 +225,8 @@ Either way, only the host installs it.
 
 ## How it works
 
-1. Your prompt goes to the model along with the block budget and the coordinate rules.
+1. Your prompt goes to the model along with the block budget, the coordinate rules and a
+   description of the area around the build.
 2. The model returns a structured list of `place` and `fill` operations in **local
    coordinates**, so it never sees where in the world you are standing.
 3. Every block id and block state is checked against the **live block registry** before
@@ -196,6 +242,59 @@ Either way, only the host installs it.
 
 Everything except step 6 lives in the `core` module, which has no Minecraft imports at all and
 is covered by 68 unit tests.
+
+## MCP: let an agent build
+
+The client mod runs a [Model Context Protocol](https://modelcontextprotocol.io) server while the
+game is open, at **`http://127.0.0.1:25586/mcp`**. An agent connected to it can see your world and
+build in it, so instead of typing `/aibuild` you can ask Claude Code "build a watchtower where I'm
+looking" and it does.
+
+To connect Claude Code, once:
+
+```
+claude mcp add --transport http --scope user aibuild http://127.0.0.1:25586/mcp
+```
+
+It works in singleplayer (blocks are written straight into the world, with redstone held still
+until the build is done, exactly like `/aibuild`) and on a multiplayer server without the mod (as
+`/setblock` and `/fill`, which needs operator). It can be connected before a world is loaded; the
+tools just say there is no world yet.
+
+| Tool | What it does |
+|---|---|
+| `get_status` | Where you are, which way you face, the block your crosshair is on, your marks, the time |
+| `look_around` | Ground height, surface blocks and existing builds around a point |
+| `read_blocks` | Every block in a box, with its full state |
+| `build` | Place blocks and filled boxes, with states checked first. Undoable |
+| `undo` / `cancel` | Undo the last build (yours or the agent's), or stop one in progress |
+| `block_info` | The states a block accepts, or a search of block ids |
+| `run_command` | Run a command as you, with your own permissions |
+| `ai_build` | Have the mod's own AI build something, as `/aibuild` would (spends your provider credit) |
+| `screenshot` | A picture of what you see |
+
+Agent builds show in chat when they finish, and `/aibuild undo` in game reverts them too.
+
+**If the game is paused**, the world is frozen: builds still go in, but only appear once you return.
+Press **F3+P** once so the game stops pausing when you click away to talk to the agent.
+
+Safety: it listens on loopback only, so nothing else on your network can reach it, and it refuses
+requests from web pages (any foreign `Origin` or `Host`). Commands run with your own permissions, so
+it can never do more than you could by typing. Settings, in `config/aibuild.json`:
+
+| Setting | Default | What it does |
+|---|---|---|
+| `mcpEnabled` | `true` (`false` in the server jar) | Run the MCP server |
+| `mcpPort` | `25586` | Its port |
+| `mcpBindAddress` | `127.0.0.1` | Anything other than loopback needs `mcpToken` |
+| `mcpToken` | empty | If set, clients must send `Authorization: Bearer <token>` |
+| `mcpMaxBlocks` / `mcpMaxSpan` | `250000` / `512` | Largest single agent build |
+| `mcpBlocksPerStep` | `4000` | How many blocks go in per step of an agent build |
+| `mcpAllowCommands` | `true` | Allow `run_command` |
+| `mcpAllowAiBuild` | `true` | Allow `ai_build` |
+
+On a dedicated server, set `mcpEnabled` to `true` in the server's config to give an agent on that
+machine the same tools. `tools/mcp_call.py` calls any tool from a terminal, for testing.
 
 ## Control port
 
@@ -332,8 +431,12 @@ All in `config/aibuild.json`.
 | `maxBlocks` | `20000` | Hard cap per build |
 | `maxRadius` / `maxHeight` | `48` | How far a build may reach from its origin |
 | `blocksPerTick` | `12` | Build speed. `0` places everything at once |
-| `originOffset` | `3` | How far in front of you the build starts |
-| `rotateToPlayer` | `true` | Turn the build to face you |
+| `originOffset` | `3` | How far in front of you the build starts, when you are not looking at a block |
+| `buildWhereLooking` | `true` | Build where the crosshair is |
+| `lookRange` | `128` | How far the crosshair reaches for that |
+| `seeSurroundings` | `true` | Show the model the area around the build |
+| `sceneRadius` / `sceneBelow` / `sceneAbove` | `16` / `8` / `24` | How much of it |
+| `rotateToPlayer` | `true` | Turn the build so its front faces you |
 | `flipRepeaterFacing` | `false` | See above |
 | `repairOnInvalidPlan` | `true` | Give the model one chance to fix itself |
 | `requireOperator` | varies | Operator only |
